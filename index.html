@@ -71,7 +71,7 @@
 </head>
 <body class="bg-gray-50 text-gray-800 font-sans selection:bg-primary selection:text-white pb-20 sm:pb-0">
 
-    <div id="toast-container" class="fixed top-20 left-1/2 -translate-x-1/2 z-[100] flex flex-col gap-2 pointer-events-none w-full max-w-sm px-4"></div>
+    <div id="toast-container" class="fixed top-20 left-1/2 -translate-x-1/2 z-[999] flex flex-col gap-2 pointer-events-none w-full max-w-sm px-4"></div>
 
     <!-- Mobile Bottom Navigation -->
     <div class="fixed bottom-0 w-full bg-white border-t border-gray-200 z-40 sm:hidden pb-safe shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)]">
@@ -125,6 +125,8 @@
                 <button type="submit" id="auth-send-btn" class="w-full bg-primary hover:bg-primaryDark text-white py-3.5 rounded-xl font-bold shadow-lg shadow-primary/30 transition-all mt-4 flex justify-center items-center gap-2">
                     Send OTP
                 </button>
+                
+                <div id="recaptcha-container"></div>
 
                 <div class="mt-6 text-center text-sm text-gray-500">
                     <span id="auth-toggle-text">Don't have an account?</span> 
@@ -135,9 +137,7 @@
             <!-- Step 2: OTP Verification -->
             <form id="auth-step-2" onsubmit="verifyUserOTP(event)" class="space-y-4 hidden text-center">
                 <p class="text-sm text-gray-500 font-medium mb-4">OTP sent to <span id="auth-display-phone" class="text-gray-900 font-bold"></span></p>
-                <div class="bg-blue-50 text-blue-600 p-2 rounded-lg text-xs font-semibold mb-4 border border-blue-100 text-left">
-                    <i class="fas fa-info-circle"></i> For demo purposes, please use OTP: 123456
-                </div>
+                
                 <div>
                     <input type="text" id="auth-otp" required placeholder="Enter 6-digit OTP" class="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-primary transition-all text-center tracking-widest font-bold text-xl" maxlength="6">
                 </div>
@@ -558,7 +558,7 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut, updateProfile } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut, updateProfile, RecaptchaVerifier, signInWithPhoneNumber } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, setDoc, onSnapshot, collection, addDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // Configuration
@@ -589,6 +589,9 @@
         let trackingMapInstance = null;
         let trackingMarker = null;
         let activeTrackingUnsubscribe = null;
+        
+        window.recaptchaVerifier = null;
+        window.confirmationResult = null;
 
         let state = {
             view: 'home',
@@ -1434,7 +1437,18 @@
             }
         }
 
-        window.sendUserOTP = function(e) {
+        function initRecaptcha() {
+            if (!window.recaptchaVerifier) {
+                window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', {
+                    'size': 'invisible',
+                    'callback': (response) => {
+                        // reCAPTCHA solved
+                    }
+                });
+            }
+        }
+
+        window.sendUserOTP = async function(e) {
             e.preventDefault();
             const phone = document.getElementById('auth-phone').value;
             const name = document.getElementById('auth-name').value;
@@ -1444,21 +1458,39 @@
                 return;
             }
 
-            // Simulate sending OTP
+            const formattedPhone = "+91" + phone;
+
             const btn = document.getElementById('auth-send-btn');
             const origText = btn.innerHTML;
             btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...';
             btn.disabled = true;
 
-            setTimeout(() => {
+            try {
+                initRecaptcha();
+                const appVerifier = window.recaptchaVerifier;
+                
+                // Request SMS via Firebase
+                window.confirmationResult = await signInWithPhoneNumber(auth, formattedPhone, appVerifier);
+                
                 document.getElementById('auth-step-1').classList.add('hidden');
                 document.getElementById('auth-step-2').classList.remove('hidden');
-                document.getElementById('auth-display-phone').textContent = "+91 " + phone;
+                document.getElementById('auth-display-phone').textContent = formattedPhone;
                 showToast("OTP sent successfully!");
                 
+            } catch (error) {
+                console.error("OTP Error:", error);
+                showToast("Failed to send OTP. Try again.", "error");
+                
+                // Reset recaptcha on error so user can try again
+                if (window.recaptchaVerifier) {
+                    window.recaptchaVerifier.render().then(function(widgetId) {
+                        grecaptcha.reset(widgetId);
+                    });
+                }
+            } finally {
                 btn.innerHTML = origText;
                 btn.disabled = false;
-            }, 800);
+            }
         }
 
         window.resetUserAuth = function() {
@@ -1472,8 +1504,8 @@
             const otp = document.getElementById('auth-otp').value;
             const btn = document.getElementById('auth-verify-btn');
             
-            if (otp !== "123456") {
-                showToast("Invalid OTP. For demo use 123456", "error");
+            if (!otp || otp.length !== 6) {
+                showToast("Please enter a valid 6-digit OTP", "error");
                 return;
             }
 
@@ -1482,22 +1514,26 @@
             btn.disabled = true;
 
             try {
+                // Confirm real Firebase OTP
+                const result = await window.confirmationResult.confirm(otp);
+                const user = result.user; // User successfully signed in via Phone
+
                 const name = document.getElementById('auth-name').value;
                 const phone = document.getElementById('auth-phone').value;
 
-                if (currentUser) {
-                    const finalName = state.authMode === 'register' ? name : (currentUser.displayName || 'LOCALZIP Member');
-                    await updateProfile(currentUser, { displayName: finalName });
-                    
-                    const userRef = doc(db, 'artifacts', appId, 'users', currentUser.uid);
-                    await setDoc(userRef, { phone: phone, name: finalName, verified: true }, { merge: true });
-                    
-                    document.getElementById('nav-login-btn').classList.add('hidden');
-                    document.getElementById('nav-profile-btn').classList.remove('hidden');
-                    document.getElementById('profile-user-name').textContent = finalName;
-                    const mobProfile = document.getElementById('mob-nav-profile-text');
-                    if(mobProfile) mobProfile.textContent = 'Profile';
-                }
+                // Update the authenticated phone user's profile
+                const finalName = state.authMode === 'register' ? name : (user.displayName || 'LOCALZIP Member');
+                await updateProfile(user, { displayName: finalName });
+                
+                const userRef = doc(db, 'artifacts', appId, 'users', user.uid);
+                await setDoc(userRef, { phone: phone, name: finalName, verified: true }, { merge: true });
+                
+                // UI updates
+                document.getElementById('nav-login-btn').classList.add('hidden');
+                document.getElementById('nav-profile-btn').classList.remove('hidden');
+                document.getElementById('profile-user-name').textContent = finalName;
+                const mobProfile = document.getElementById('mob-nav-profile-text');
+                if(mobProfile) mobProfile.textContent = 'Profile';
 
                 showToast(state.authMode === 'register' ? "Registration successful!" : "Signed in successfully!");
                 closeAuthModal();
@@ -1505,7 +1541,7 @@
                 
             } catch (error) {
                 console.error("Auth error:", error);
-                showToast("Verification failed.", "error");
+                showToast("Invalid OTP. Please try again.", "error");
             } finally {
                 btn.innerHTML = origText;
                 btn.disabled = false;
