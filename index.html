@@ -1442,7 +1442,7 @@
                 window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', {
                     'size': 'invisible',
                     'callback': (response) => {
-                        // reCAPTCHA solved
+                        // reCAPTCHA solved silently
                     }
                 });
             }
@@ -1469,17 +1469,23 @@
                 initRecaptcha();
                 const appVerifier = window.recaptchaVerifier;
                 
-                // Request SMS via Firebase
+                // CRITICAL: Requesting REAL SMS via Firebase
                 window.confirmationResult = await signInWithPhoneNumber(auth, formattedPhone, appVerifier);
                 
                 document.getElementById('auth-step-1').classList.add('hidden');
                 document.getElementById('auth-step-2').classList.remove('hidden');
                 document.getElementById('auth-display-phone').textContent = formattedPhone;
-                showToast("OTP sent successfully!");
+                showToast("Real OTP sent via SMS!");
                 
             } catch (error) {
                 console.error("OTP Error:", error);
-                showToast("Failed to send OTP. Try again.", "error");
+                
+                // Give user a helpful hint if domain is blocked
+                if(error.code === 'auth/unauthorized-domain') {
+                    showToast("Error: Domain not authorized in Firebase Console.", "error");
+                } else {
+                    showToast("Failed to send OTP. Check phone format.", "error");
+                }
                 
                 // Reset recaptcha on error so user can try again
                 if (window.recaptchaVerifier) {
@@ -1514,7 +1520,7 @@
             btn.disabled = true;
 
             try {
-                // Confirm real Firebase OTP
+                // CRITICAL: Confirm real Firebase OTP entered by user
                 const result = await window.confirmationResult.confirm(otp);
                 const user = result.user; // User successfully signed in via Phone
 
@@ -1541,7 +1547,11 @@
                 
             } catch (error) {
                 console.error("Auth error:", error);
-                showToast("Invalid OTP. Please try again.", "error");
+                if (error.code === 'auth/invalid-verification-code') {
+                    showToast("Incorrect OTP entered. Try again.", "error");
+                } else {
+                    showToast("Invalid OTP or expired.", "error");
+                }
             } finally {
                 btn.innerHTML = origText;
                 btn.disabled = false;
