@@ -1458,7 +1458,10 @@
                 return;
             }
 
-            const formattedPhone = "+91" + phone;
+            // Strip spaces to ensure clean 10-digit number
+            const cleanPhone = phone.trim();
+            const formattedPhone = "+91" + cleanPhone;
+            console.log("Attempting to send SMS to:", formattedPhone);
 
             const btn = document.getElementById('auth-send-btn');
             const origText = btn.innerHTML;
@@ -1475,17 +1478,24 @@
                 document.getElementById('auth-step-1').classList.add('hidden');
                 document.getElementById('auth-step-2').classList.remove('hidden');
                 document.getElementById('auth-display-phone').textContent = formattedPhone;
-                showToast("Real OTP sent via SMS!");
+                showToast("OTP sent successfully!");
                 
             } catch (error) {
-                console.error("OTP Error:", error);
+                console.error("Detailed OTP Error:", error);
                 
-                // Give user a helpful hint if domain is blocked
+                // Extract EXACT Firebase Error Message
+                let errorMsg = error.message || "Failed to send OTP.";
+                
                 if(error.code === 'auth/unauthorized-domain') {
-                    showToast("Error: Domain not authorized in Firebase Console.", "error");
-                } else {
-                    showToast("Failed to send OTP. Check phone format.", "error");
+                    errorMsg = "Domain not authorized in Firebase Console.";
+                } else if (error.code === 'auth/invalid-phone-number') {
+                    errorMsg = "Invalid phone number format.";
+                } else if (error.code === 'auth/too-many-requests') {
+                    errorMsg = "Too many requests. Try again later.";
                 }
+                
+                // Show precise error in the popup toast
+                showToast(errorMsg, "error");
                 
                 // Reset recaptcha on error so user can try again
                 if (window.recaptchaVerifier) {
