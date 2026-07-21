@@ -91,6 +91,9 @@
             </nav>
             
             <div class="p-4 border-t border-gray-100">
+                <button onclick="requestPushPermissions()" id="btn-push-auth" class="w-full flex items-center gap-3 px-4 py-3 rounded-xl font-medium text-blue-600 hover:bg-blue-50 transition-colors mb-2">
+                    <i class="fas fa-bell w-5"></i> Enable Push Alerts
+                </button>
                 <button onclick="handleLogout()" class="w-full flex items-center gap-3 px-4 py-3 rounded-xl font-medium text-red-600 hover:bg-red-50 transition-colors">
                     <i class="fas fa-sign-out-alt w-5"></i> Logout
                 </button>
@@ -380,6 +383,7 @@
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-messaging.js";
 
         const providedConfig = {
             apiKey: "AIzaSyAZA70bgxqeMsRMP1ri6B_FNLyD5CZA3fc",
@@ -397,6 +401,7 @@
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
+        const messaging = getMessaging(app);
 
         let currentUser = null;
         let menuData = [];
@@ -406,6 +411,10 @@
         
         let knownOrderIds = new Set();
         let initialLoad = true;
+
+        // Delivery Tracking State
+        let watchId = null;
+        let activeTrackingOrderId = null;
 
         window.showToast = function(message, type = 'success') {
             const container = document.getElementById('toast-container');
@@ -459,6 +468,51 @@
                 console.error("Logout Error", error);
             }
         }
+
+        window.requestPushPermissions = async function() {
+            try {
+                const btn = document.getElementById('btn-push-auth');
+                btn.innerHTML = '<i class="fas fa-spinner fa-spin w-5"></i> Configuring...';
+                
+                // Request browser permission
+                const permission = await Notification.requestPermission();
+                if (permission === 'granted') {
+                    // CRITICAL: Replace 'YOUR_VAPID_KEY' with your Web Push Key from Firebase Console -> Project Settings -> Cloud Messaging -> Web configuration
+                    const currentToken = await getToken(messaging, { vapidKey: 'YOUR_VAPID_KEY_HERE' });
+                    
+                    if (currentToken) {
+                        // Save token to Firestore so Cloud Functions know where to send the alert
+                        const tokenRef = doc(db, 'artifacts', appId, 'public', 'admin_tokens', currentToken);
+                        await setDoc(tokenRef, { token: currentToken, createdAt: Date.now() });
+                        
+                        btn.innerHTML = '<i class="fas fa-check-circle w-5 text-green-500"></i> Alerts Enabled';
+                        showToast("Push notifications enabled successfully!");
+                    }
+                } else {
+                    btn.innerHTML = '<i class="fas fa-bell-slash w-5"></i> Permission Denied';
+                    showToast("Notification permission denied by browser.", "error");
+                }
+            } catch (error) {
+                console.error("FCM Error", error);
+                document.getElementById('btn-push-auth').innerHTML = '<i class="fas fa-bell w-5"></i> Enable Push Alerts';
+                showToast("Error configuring notifications. Did you add the VAPID key?", "error");
+            }
+        }
+
+        // Handle messages when the app is OPEN (Foreground)
+        onMessage(messaging, (payload) => {
+            console.log('Message received in foreground ', payload);
+            showToast(`🔔 ${payload.notification.title}: ${payload.notification.body}`);
+            
+            // Play sound for foreground
+            try { 
+                const alertSound = document.getElementById('order-alert-sound');
+                alertSound.currentTime = 0; 
+                alertSound.loop = true;
+                alertSound.play();
+                setTimeout(() => { alertSound.pause(); alertSound.currentTime = 0; }, 5000);
+            } catch(e){}
+        });
 
         async function initAuth() {
             onAuthStateChanged(auth, (user) => {
@@ -562,12 +616,67 @@
         window.updateOrderStatus = async function(orderId, newStatus) {
             try {
                 const orderRef = doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId);
-                await updateDoc(orderRef, { status: newStatus });
+                
+                // Automatically set delivery partner ID to Admin if they accept it
+                const updateData = { status: newStatus };
+                if (newStatus === 'Accepted' && currentUser) {
+                    updateData.deliveryPartnerId = currentUser.uid;
+                }
+
+                await updateDoc(orderRef, updateData);
                 showToast(`Order status updated to ${newStatus}`);
+
+                // Automatically stop tracking if delivered or cancelled
+                if ((newStatus === 'Delivered' || newStatus === 'Cancelled') && activeTrackingOrderId === orderId) {
+                    stopLocationTracking();
+                }
             } catch (error) {
                 console.error("Failed to update status:", error);
                 showToast("Failed to update status", "error");
             }
+        }
+
+        // --- Live Delivery Tracking (Admin acts as Rider) ---
+        window.startLocationTracking = function(orderId) {
+            if (!navigator.geolocation) {
+                showToast("GPS not supported by your device", "error");
+                return;
+            }
+            
+            // Stop existing if any
+            if (watchId) stopLocationTracking();
+            
+            activeTrackingOrderId = orderId;
+            showToast("Started sharing Live GPS with customer!", "success");
+            renderOrdersTable(); // Refresh UI to show Stop button
+            
+            watchId = navigator.geolocation.watchPosition(async (position) => {
+                if(!activeTrackingOrderId) return;
+                
+                const { latitude, longitude } = position.coords;
+                try {
+                    const orderRef = doc(db, 'artifacts', appId, 'public', 'data', 'orders', activeTrackingOrderId);
+                    await updateDoc(orderRef, {
+                        partnerLocation: { lat: latitude, lng: longitude, updated: Date.now() }
+                    });
+                } catch(e) {
+                    console.error("Error syncing location", e);
+                }
+            }, (error) => {
+                console.error("GPS Error", error);
+                showToast("Please enable GPS/Location Services", "error");
+                stopLocationTracking();
+            }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 5000 });
+        }
+
+        window.stopLocationTracking = function() {
+            if (watchId) {
+                navigator.geolocation.clearWatch(watchId);
+                watchId = null;
+            }
+            activeTrackingOrderId = null;
+            showToast("Live GPS tracking stopped.", "bell");
+            renderOrdersTable(); // Refresh UI
         }
 
         // --- Live Orders Logic ---
@@ -602,420 +711,14 @@
                 if(order.status === 'Delivered') statusColor = 'bg-green-100 text-green-700 border-green-200';
                 if(order.status === 'Cancelled') statusColor = 'bg-red-100 text-red-700 border-red-200';
 
-                return `
-                <tr class="hover:bg-gray-50/50 transition-colors">
-                    <td class="px-6 py-4">
-                        <div class="font-bold text-gray-900">#${order.orderId}</div>
-                        <div class="text-xs text-gray-500 mt-1">${time}</div>
-                        <div class="text-[10px] font-bold text-gray-400 uppercase mt-1 border border-gray-200 rounded px-1.5 py-0.5 inline-block">${order.payment}</div>
-                    </td>
-                    <td class="px-6 py-4">
-                        <div class="font-bold text-gray-800">${order.customer.name}</div>
-                        <div class="text-xs text-gray-500">${order.customer.phone}</div>
-                        <div class="text-[11px] text-gray-500 mt-1 max-w-[200px] truncate" title="${order.customer.address}">${order.customer.address}</div>
-                    </td>
-                    <td class="px-6 py-4">
-                        <div class="text-xs text-gray-600 max-w-[200px] whitespace-normal line-clamp-2" title="${itemsList}">${itemsList}</div>
-                    </td>
-                    <td class="px-6 py-4">
-                        <div class="font-bold text-gray-900">₹${order.totals.total.toFixed(2)}</div>
-                    </td>
-                    <td class="px-6 py-4">
-                        <select onchange="updateOrderStatus('${order.fbId}', this.value)" class="px-2.5 py-1 text-[11px] font-bold rounded-md border ${statusColor} outline-none cursor-pointer appearance-none">
-                            <option value="Preparing" ${order.status === 'Preparing' ? 'selected' : ''}>Preparing</option>
-                            <option value="Accepted" ${order.status === 'Accepted' ? 'selected' : ''}>Accepted</option>
-                            <option value="Picked Up" ${order.status === 'Picked Up' ? 'selected' : ''}>Picked Up</option>
-                            <option value="Delivered" ${order.status === 'Delivered' ? 'selected' : ''}>Delivered</option>
-                            <option value="Cancelled" ${order.status === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
-                        </select>
-                        ${order.deliveryPartnerId ? `<div class="text-[10px] text-gray-500 mt-2 font-mono" title="Partner ID">ID: ${order.deliveryPartnerId.substring(0,8)}</div>` : '<div class="text-[10px] text-gray-400 mt-2">Waiting for Partner</div>'}
-                    </td>
-                </tr>
-                `;
-            }).join('');
-        }
-
-        // --- Store/Restaurant Logic ---
-        function updateRestaurantDropdown() {
-            const select = document.getElementById('item-restaurant');
-            if(restaurantsData.length === 0) {
-                select.innerHTML = '<option value="" disabled selected>Please add a Store first</option>';
-            } else {
-                select.innerHTML = restaurantsData.map(r => `<option value="${r.fbId}">${r.name}</option>`).join('');
-            }
-        }
-
-        // --- Categories Logic ---
-        function updateItemCategoryDropdown() {
-            const select = document.getElementById('item-category');
-            if(categoriesData.length === 0) {
-                select.innerHTML = '<option value="" disabled selected>Please add a Category first</option>';
-            } else {
-                select.innerHTML = categoriesData.map(c => `<option value="${c.name}">${c.name}</option>`).join('');
-            }
-        }
-
-        window.openCategoryModal = function(fbId = null) {
-            const modal = document.getElementById('category-modal');
-            const content = document.getElementById('category-modal-content');
-            
-            if(fbId) {
-                const cat = categoriesData.find(c => c.fbId === fbId);
-                if(cat) {
-                    document.getElementById('category-modal-title').textContent = "Edit Category";
-                    document.getElementById('cat-fb-id').value = cat.fbId;
-                    document.getElementById('cat-name').value = cat.name;
-                    document.getElementById('cat-group').value = cat.group || '';
-                    document.getElementById('cat-img').value = cat.img;
-                    document.getElementById('cat-submit-btn').innerHTML = "Update Category";
-                }
-            } else {
-                document.getElementById('category-form').reset();
-                document.getElementById('category-modal-title').textContent = "Add New Category";
-                document.getElementById('cat-fb-id').value = "";
-                document.getElementById('cat-submit-btn').innerHTML = "Save Category";
-            }
-
-            modal.classList.remove('hidden');
-            requestAnimationFrame(() => {
-                modal.classList.remove('opacity-0');
-                content.classList.remove('scale-95');
-            });
-        }
-
-        window.closeCategoryModal = function() {
-            const modal = document.getElementById('category-modal');
-            const content = document.getElementById('category-modal-content');
-            modal.classList.add('opacity-0');
-            content.classList.add('scale-95');
-            setTimeout(() => modal.classList.add('hidden'), 300);
-        }
-
-        window.handleCategorySubmit = async function(e) {
-            e.preventDefault();
-            const fbId = document.getElementById('cat-fb-id').value;
-            const data = {
-                name: document.getElementById('cat-name').value,
-                group: document.getElementById('cat-group').value,
-                img: document.getElementById('cat-img').value,
-                updatedAt: Date.now()
-            };
-
-            const btn = document.getElementById('cat-submit-btn');
-            const origText = btn.innerHTML;
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-            btn.disabled = true;
-
-            try {
-                let docRef;
-                if(fbId) {
-                    docRef = doc(db, 'artifacts', appId, 'public', 'data', 'categories', fbId);
-                } else {
-                    docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'categories'));
-                    data.createdAt = Date.now();
-                }
-                
-                await setDoc(docRef, data, { merge: true });
-                showToast(`Category ${fbId ? 'updated' : 'added'} successfully!`);
-                closeCategoryModal();
-            } catch (error) {
-                console.error(error);
-                showToast("Failed to save category", "error");
-            } finally {
-                btn.innerHTML = origText;
-                btn.disabled = false;
-            }
-        }
-
-        window.deleteCategory = async function(fbId) {
-            if(confirm("Are you sure you want to delete this category? Products within it will not be deleted.")) {
-                try {
-                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'categories', fbId));
-                    showToast("Category deleted successfully!");
-                } catch(error) {
-                    console.error(error);
-                    showToast("Failed to delete category", "error");
-                }
-            }
-        }
-
-        function renderCategoriesTable() {
-            const tbody = document.getElementById('categories-table-body');
-            
-            if(categoriesData.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="4" class="px-6 py-12 text-center text-gray-500">No categories added yet.</td></tr>`;
-                return;
-            }
-
-            tbody.innerHTML = categoriesData.map(cat => {
-                return `
-                <tr class="hover:bg-gray-50/50 transition-colors">
-                    <td class="px-6 py-4">
-                        <div class="w-12 h-12 rounded-lg bg-blue-50/50 p-1 overflow-hidden border border-gray-100 flex items-center justify-center">
-                            <img src="${cat.img}" class="max-w-full max-h-full object-contain mix-blend-multiply" onerror="this.src='https://placehold.co/100x100/e2e8f0/94a3b8'">
-                        </div>
-                    </td>
-                    <td class="px-6 py-4 font-bold text-gray-900">${cat.name}</td>
-                    <td class="px-6 py-4 text-gray-600 font-medium">${cat.group || '-'}</td>
-                    <td class="px-6 py-4 text-right">
-                        <div class="flex items-center justify-end gap-2">
-                            <button onclick="openCategoryModal('${cat.fbId}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-pen text-xs"></i></button>
-                            <button onclick="deleteCategory('${cat.fbId}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-trash text-xs"></i></button>
-                        </div>
-                    </td>
-                </tr>
-                `;
-            }).join('');
-        }
-
-        window.openRestaurantModal = function(fbId = null) {
-            const modal = document.getElementById('restaurant-modal');
-            const content = document.getElementById('restaurant-modal-content');
-            
-            if(fbId) {
-                const rest = restaurantsData.find(r => r.fbId === fbId);
-                if(rest) {
-                    document.getElementById('restaurant-modal-title').textContent = "Edit Store";
-                    document.getElementById('rest-fb-id').value = rest.fbId;
-                    document.getElementById('rest-name').value = rest.name;
-                    document.getElementById('rest-cuisines').value = rest.cuisines || '';
-                    document.getElementById('rest-img').value = rest.img;
-                    document.getElementById('rest-submit-btn').innerHTML = "Update Store";
-                }
-            } else {
-                document.getElementById('restaurant-form').reset();
-                document.getElementById('restaurant-modal-title').textContent = "Add New Store";
-                document.getElementById('rest-fb-id').value = "";
-                document.getElementById('rest-submit-btn').innerHTML = "Save Store";
-            }
-
-            modal.classList.remove('hidden');
-            requestAnimationFrame(() => {
-                modal.classList.remove('opacity-0');
-                content.classList.remove('scale-95');
-            });
-        }
-
-        window.closeRestaurantModal = function() {
-            const modal = document.getElementById('restaurant-modal');
-            const content = document.getElementById('restaurant-modal-content');
-            modal.classList.add('opacity-0');
-            content.classList.add('scale-95');
-            setTimeout(() => modal.classList.add('hidden'), 300);
-        }
-
-        window.handleRestaurantSubmit = async function(e) {
-            e.preventDefault();
-            const fbId = document.getElementById('rest-fb-id').value;
-            const data = {
-                name: document.getElementById('rest-name').value,
-                cuisines: document.getElementById('rest-cuisines').value,
-                img: document.getElementById('rest-img').value,
-                updatedAt: Date.now()
-            };
-
-            const btn = document.getElementById('rest-submit-btn');
-            const origText = btn.innerHTML;
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-            btn.disabled = true;
-
-            try {
-                let docRef;
-                if(fbId) {
-                    docRef = doc(db, 'artifacts', appId, 'public', 'data', 'restaurants', fbId);
-                } else {
-                    docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'restaurants'));
-                    data.createdAt = Date.now();
-                }
-                
-                await setDoc(docRef, data, { merge: true });
-                showToast(`Store ${fbId ? 'updated' : 'added'} successfully!`);
-                closeRestaurantModal();
-            } catch (error) {
-                console.error(error);
-                showToast("Failed to save store", "error");
-            } finally {
-                btn.innerHTML = origText;
-                btn.disabled = false;
-            }
-        }
-
-        window.deleteRestaurant = async function(fbId) {
-            if(confirm("Are you sure you want to delete this store? This will not delete its products automatically.")) {
-                try {
-                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'restaurants', fbId));
-                    showToast("Store deleted successfully!");
-                } catch(error) {
-                    console.error(error);
-                    showToast("Failed to delete store", "error");
-                }
-            }
-        }
-
-        function renderRestaurantsTable() {
-            const tbody = document.getElementById('restaurants-table-body');
-            
-            if(restaurantsData.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="5" class="px-6 py-12 text-center text-gray-500">No stores added yet.</td></tr>`;
-                return;
-            }
-
-            tbody.innerHTML = restaurantsData.map(rest => {
-                const prodCount = menuData.filter(m => m.restaurantId === rest.fbId).length;
-                return `
-                <tr class="hover:bg-gray-50/50 transition-colors">
-                    <td class="px-6 py-4">
-                        <div class="w-16 h-12 rounded-lg bg-gray-100 overflow-hidden border border-gray-200">
-                            <img src="${rest.img}" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/100x100/e2e8f0/94a3b8'">
-                        </div>
-                    </td>
-                    <td class="px-6 py-4 font-bold text-gray-900">${rest.name}</td>
-                    <td class="px-6 py-4 text-gray-500 text-xs">${rest.cuisines || '-'}</td>
-                    <td class="px-6 py-4 font-semibold text-primary">${prodCount} Products</td>
-                    <td class="px-6 py-4 text-right">
-                        <div class="flex items-center justify-end gap-2">
-                            <button onclick="openRestaurantModal('${rest.fbId}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-pen text-xs"></i></button>
-                            <button onclick="deleteRestaurant('${rest.fbId}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-trash text-xs"></i></button>
-                        </div>
-                    </td>
-                </tr>
-                `;
-            }).join('');
-        }
-
-        // --- Menu/Products Logic ---
-        window.openItemModal = function(fbId = null) {
-            const modal = document.getElementById('item-modal');
-            const content = document.getElementById('item-modal-content');
-            
-            if(restaurantsData.length === 0) {
-                showToast("Please add a Store before adding products", "error");
-                switchTab('restaurants');
-                return;
-            }
-            
-            if(fbId) {
-                const item = menuData.find(i => i.fbId === fbId);
-                if(item) {
-                    document.getElementById('item-modal-title').textContent = "Edit Product";
-                    document.getElementById('item-fb-id').value = item.fbId;
-                    document.getElementById('item-id').value = item.id;
-                    document.getElementById('item-name').value = item.name;
-                    document.getElementById('item-price').value = item.price;
-                    document.getElementById('item-mrp').value = item.mrp || '';
-                    document.getElementById('item-category').value = item.category;
-                    document.getElementById('item-img').value = item.img;
-                    document.getElementById('item-gallery').value = (item.gallery && Array.isArray(item.gallery)) ? item.gallery.join(', ') : '';
-                    document.getElementById('item-desc').value = item.desc || '';
-                    
-                    if(item.restaurantId) {
-                        document.getElementById('item-restaurant').value = item.restaurantId;
+                // Determine if GPS tracking UI should be shown
+                let trackingUI = '';
+                if (order.status === 'Accepted' || order.status === 'Picked Up') {
+                    if (activeTrackingOrderId === order.fbId) {
+                        trackingUI = `<button onclick="stopLocationTracking()" class="mt-2 w-full bg-red-50 text-red-600 border border-red-200 px-2 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors hover:bg-red-100"><div class="w-2 h-2 bg-red-500 rounded-full animate-pulse"></div> Stop GPS Sharing</button>`;
+                    } else {
+                        trackingUI = `<button onclick="startLocationTracking('${order.fbId}')" class="mt-2 w-full bg-blue-50 text-blue-600 border border-blue-200 px-2 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors hover:bg-blue-100"><i class="fas fa-location-arrow"></i> Share Live Location</button>`;
                     }
-                    
-                    document.getElementById('item-submit-btn').innerHTML = '<i class="fas fa-save"></i> Update Product';
-                }
-            } else {
-                document.getElementById('item-form').reset();
-                document.getElementById('item-modal-title').textContent = "Add New Product";
-                document.getElementById('item-fb-id').value = "";
-                document.getElementById('item-id').value = Date.now();
-                document.getElementById('item-submit-btn').innerHTML = '<i class="fas fa-save"></i> Save Product';
-            }
-
-            modal.classList.remove('hidden');
-            requestAnimationFrame(() => {
-                modal.classList.remove('opacity-0');
-                content.classList.remove('scale-95');
-            });
-        }
-
-        window.closeItemModal = function() {
-            const modal = document.getElementById('item-modal');
-            const content = document.getElementById('item-modal-content');
-            modal.classList.add('opacity-0');
-            content.classList.add('scale-95');
-            setTimeout(() => modal.classList.add('hidden'), 300);
-        }
-
-        window.handleItemSubmit = async function(e) {
-            e.preventDefault();
-            
-            const fbId = document.getElementById('item-fb-id').value;
-            
-            let galleryArray = [];
-            const galleryVal = document.getElementById('item-gallery').value.trim();
-            if(galleryVal) {
-                galleryArray = galleryVal.split(',').map(url => url.trim()).filter(url => url.length > 0);
-            }
-
-            const data = {
-                id: parseInt(document.getElementById('item-id').value),
-                name: document.getElementById('item-name').value,
-                price: parseFloat(document.getElementById('item-price').value),
-                category: document.getElementById('item-category').value,
-                img: document.getElementById('item-img').value,
-                gallery: galleryArray,
-                desc: document.getElementById('item-desc').value,
-                restaurantId: document.getElementById('item-restaurant').value,
-                updatedAt: Date.now()
-            };
-
-            const mrpVal = document.getElementById('item-mrp').value;
-            if(mrpVal) data.mrp = parseFloat(mrpVal);
-
-            const btn = document.getElementById('item-submit-btn');
-            const origText = btn.innerHTML;
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-            btn.disabled = true;
-
-            try {
-                let docRef;
-                if(fbId) {
-                    docRef = doc(db, 'artifacts', appId, 'public', 'data', 'menuItems', fbId);
-                } else {
-                    docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'menuItems'));
-                    data.createdAt = Date.now();
-                }
-                
-                await setDoc(docRef, data, { merge: true });
-                showToast(`Product ${fbId ? 'updated' : 'added'} successfully!`);
-                closeItemModal();
-            } catch (error) {
-                console.error(error);
-                showToast("Failed to save product", "error");
-            } finally {
-                btn.innerHTML = origText;
-                btn.disabled = false;
-            }
-        }
-
-        window.deleteItem = async function(fbId) {
-            if(confirm("Are you sure you want to delete this product?")) {
-                try {
-                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'menuItems', fbId));
-                    showToast("Product deleted successfully!");
-                } catch(error) {
-                    console.error(error);
-                    showToast("Failed to delete product", "error");
-                }
-            }
-        }
-
-        function renderMenuTable() {
-            const tbody = document.getElementById('menu-table-body');
-            
-            if(menuData.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="6" class="px-6 py-12 text-center text-gray-500">No products added yet.</td></tr>`;
-                return;
-            }
-
-            tbody.innerHTML = menuData.map(item => {
-                const rest = restaurantsData.find(r => r.fbId === item.restaurantId);
-                const restName = rest ? rest.name : '<span class="text-red-500">Unassigned</span>';
-                
-                let pricingHtml = `<div class="font-bold text-gray-900">₹${item.price}</div>`;
-                if(item.mrp && item.mrp > item.price) {
-                    pricingHtml = `<div class="text-[10px] text-gray-400 line-through leading-none mb-0.5">₹${item.mrp}</div><div class="font-bold text-gray-900 leading-none">₹${item.price}</div>`;
                 }
 
                 return `
@@ -1026,19 +729,14 @@
                         </div>
                     </td>
                     <td class="px-6 py-4">
-                        <div class="font-bold text-gray-900">${item.name}</div>
-                        <div class="text-xs text-gray-500 truncate max-w-[200px]" title="${item.desc || ''}">${item.desc || '-'}</div>
-                    </td>
-                    <td class="px-6 py-4 font-semibold text-gray-700">${restName}</td>
-                    <td class="px-6 py-4">
-                        <span class="bg-gray-100 text-gray-600 px-2.5 py-1 rounded-md text-xs font-semibold">${item.category}</span>
-                    </td>
-                    <td class="px-6 py-4">${pricingHtml}</td>
-                    <td class="px-6 py-4 text-right">
-                        <div class="flex items-center justify-end gap-2">
-                            <button onclick="openItemModal('${item.fbId}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-pen text-xs"></i></button>
-                            <button onclick="deleteItem('${item.fbId}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white transition-colors flex items-center justify-center"><i class="fas fa-trash text-xs"></i></button>
-                        </div>
+                        <select onchange="updateOrderStatus('${order.fbId}', this.value)" class="px-2.5 py-1 text-[11px] font-bold rounded-md border ${statusColor} outline-none cursor-pointer appearance-none w-full">
+                            <option value="Preparing" ${order.status === 'Preparing' ? 'selected' : ''}>Preparing</option>
+                            <option value="Accepted" ${order.status === 'Accepted' ? 'selected' : ''}>Accepted</option>
+                            <option value="Picked Up" ${order.status === 'Picked Up' ? 'selected' : ''}>Picked Up</option>
+                            <option value="Delivered" ${order.status === 'Delivered' ? 'selected' : ''}>Delivered</option>
+                            <option value="Cancelled" ${order.status === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
+                        </select>
+                        ${trackingUI}
                     </td>
                 </tr>
                 `;
